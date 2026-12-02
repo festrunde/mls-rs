@@ -20,6 +20,12 @@ use super::key_schedule::kdf_expand_with_label;
 
 pub(crate) const MAX_RATCHET_BACK_HISTORY: u32 = 1024;
 
+/// How many skipped message keys a ratchet keeps for messages that arrive out of order.
+/// Without a bound, a sender that jumps ahead makes every receiver store a key per skipped
+/// generation, and the state grows with each such message.
+#[cfg(feature = "out_of_order")]
+pub(crate) const MAX_SKIPPED_KEYS: u32 = 10;
+
 #[derive(Clone, Debug, PartialEq, MlsSize, MlsEncode, MlsDecode)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
@@ -493,9 +499,22 @@ impl MlsDecode for SecretKeyRatchet {
                     items.insert(item.generation, item);
                 }
 
+                trim_history(&mut items);
+
                 Ok(items)
             })?,
         })
+    }
+}
+
+/// Drops the oldest skipped keys until at most `MAX_SKIPPED_KEYS` remain.
+#[cfg(feature = "out_of_order")]
+fn trim_history(history: &mut LargeMap<u32, MessageKeyData>) {
+    while history.len() > MAX_SKIPPED_KEYS as usize {
+        let Some(oldest) = history.keys().min().copied() else {
+            return;
+        };
+        history.remove(&oldest);
     }
 }
 
@@ -555,9 +574,16 @@ impl SecretKeyRatchet {
         }
 
         #[cfg(feature = "out_of_order")]
-        while self.generation < generation {
-            let key_data = self.next_message_key(cipher_suite_provider).await?;
-            self.history.insert(key_data.generation, key_data);
+        {
+            while self.generation < generation {
+                let key_data = self.next_message_key(cipher_suite_provider).await?;
+
+                if key_data.generation + MAX_SKIPPED_KEYS >= generation {
+                    self.history.insert(key_data.generation, key_data);
+                }
+            }
+
+            trim_history(&mut self.history);
         }
 
         self.next_message_key(cipher_suite_provider).await
@@ -890,17 +916,60 @@ mod tests {
 
         assert_eq!(last_key, ordered_keys[ordered_keys.len() - 1]);
 
-        // Get all the other keys
-        let mut back_history_keys = Vec::<MessageKeyData>::new();
+        // Only the last MAX_SKIPPED_KEYS skipped keys are kept
+        let first_kept = MAX_RATCHET_BACK_HISTORY - MAX_SKIPPED_KEYS;
 
-        for i in 0..MAX_RATCHET_BACK_HISTORY - 1 {
-            back_history_keys.push(ratchet_clone.get_message_key(&provider, i).await.unwrap());
+        for i in first_kept..MAX_RATCHET_BACK_HISTORY {
+            let key = ratchet_clone.get_message_key(&provider, i).await.unwrap();
+            assert_eq!(key, ordered_keys[i as usize]);
         }
 
-        assert_eq!(
-            back_history_keys,
-            ordered_keys[..(MAX_RATCHET_BACK_HISTORY as usize) - 1]
-        );
+        let res = ratchet_clone.get_message_key(&provider, first_kept - 1).await;
+        assert_matches!(res, Err(MlsError::KeyMissing(_)));
+    }
+
+    #[cfg(feature = "out_of_order")]
+    #[maybe_async::test(not(mls_build_async), async(mls_build_async, crate::futures_test))]
+    async fn skipped_keys_stay_bounded_over_many_jumps() {
+        let provider = test_cipher_suite_provider(TEST_CIPHER_SUITE);
+
+        let mut ratchet = SecretKeyRatchet::new(&provider, &[0u8; 32], KeyType::Application)
+            .await
+            .unwrap();
+
+        let mut generation = 0;
+
+        for _ in 0..50 {
+            generation += MAX_RATCHET_BACK_HISTORY;
+            ratchet.get_message_key(&provider, generation).await.unwrap();
+            assert!(ratchet.history.len() <= MAX_SKIPPED_KEYS as usize);
+        }
+
+        // Small reorders inside the window still decrypt
+        ratchet.get_message_key(&provider, generation + 5).await.unwrap();
+        ratchet.get_message_key(&provider, generation + 3).await.unwrap();
+        assert!(ratchet.history.len() <= MAX_SKIPPED_KEYS as usize);
+    }
+
+    #[cfg(feature = "out_of_order")]
+    #[maybe_async::test(not(mls_build_async), async(mls_build_async, crate::futures_test))]
+    async fn decoding_trims_an_oversized_history() {
+        let provider = test_cipher_suite_provider(TEST_CIPHER_SUITE);
+
+        let mut ratchet = SecretKeyRatchet::new(&provider, &[0u8; 32], KeyType::Application)
+            .await
+            .unwrap();
+
+        // A state written before the cap: every skipped key kept
+        while ratchet.generation < 100 {
+            let key = ratchet.next_message_key(&provider).await.unwrap();
+            ratchet.history.insert(key.generation, key);
+        }
+
+        let decoded = SecretKeyRatchet::mls_decode(&mut &*ratchet.mls_encode_to_vec().unwrap()).unwrap();
+
+        assert_eq!(decoded.history.len(), MAX_SKIPPED_KEYS as usize);
+        assert_eq!(decoded.history.keys().min().copied(), Some(100 - MAX_SKIPPED_KEYS));
     }
 
     #[cfg(not(feature = "out_of_order"))]
