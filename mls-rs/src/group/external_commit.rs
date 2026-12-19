@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
 use mls_rs_core::{
-    crypto::SignatureSecretKey, extension::ExtensionList, identity::SigningIdentity,
+    crypto::{CipherSuiteProvider, HpkePublicKey, SignatureSecretKey},
+    extension::{ExtensionList, ExtensionType},
+    identity::SigningIdentity,
 };
 
 use crate::{
@@ -43,6 +45,35 @@ use crate::group::{
 };
 
 use super::{validate_tree_and_info_joiner, ExportedTree};
+
+/// The GroupInfo's external_pub key. RFC 9420 encodes it as a vector
+/// (`HPKEPublicKey external_pub`); ts-mls before 2.0 writes the bare key.
+/// The vector form is taken when it holds a valid KEM key, else the bare
+/// data when that is one. The GroupInfo signature covers the data either way.
+fn external_pub<P: CipherSuiteProvider>(
+    extensions: &ExtensionList,
+    cipher_suite: &P,
+) -> Result<HpkePublicKey, MlsError> {
+    let valid = |k: &HpkePublicKey| cipher_suite.kem_public_key_validate(k).is_ok();
+    let encoded = extensions.get_as::<ExternalPubExt>();
+    if let Ok(Some(ext)) = &encoded {
+        if valid(&ext.external_pub) {
+            return Ok(ext.external_pub.clone());
+        }
+    }
+    let raw = extensions
+        .get(ExtensionType::EXTERNAL_PUB)
+        .ok_or(MlsError::MissingExternalPubExtension)?;
+    let bare = HpkePublicKey::from(raw.extension_data);
+    if valid(&bare) {
+        return Ok(bare);
+    }
+    match encoded {
+        Ok(Some(ext)) => Ok(ext.external_pub),
+        Ok(None) => Err(MlsError::MissingExternalPubExtension),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// A builder that aids with the construction of an external commit.
 pub struct ExternalCommitBuilder<C: ClientConfig> {
@@ -180,10 +211,7 @@ impl<C: ClientConfig> ExternalCommitBuilder<C> {
             group_info.group_context.cipher_suite,
         )?;
 
-        let external_pub_ext = group_info
-            .extensions
-            .get_as::<ExternalPubExt>()?
-            .ok_or(MlsError::MissingExternalPubExtension)?;
+        let external_pub = external_pub(&group_info.extensions, &cipher_suite)?;
 
         let public_tree = validate_tree_and_info_joiner(
             protocol_version,
@@ -205,7 +233,7 @@ impl<C: ClientConfig> ExternalCommitBuilder<C> {
         .await?;
 
         let (init_secret, kem_output) =
-            InitSecret::encode_for_external(&cipher_suite, &external_pub_ext.external_pub).await?;
+            InitSecret::encode_for_external(&cipher_suite, &external_pub).await?;
 
         let epoch_secrets = EpochSecrets {
             #[cfg(feature = "psk")]
@@ -299,5 +327,41 @@ impl<C: ClientConfig> ExternalCommitBuilder<C> {
         group.apply_pending_commit().await?;
 
         Ok((group, commit_output.commit_message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        crypto::test_utils::test_cipher_suite_provider, extension::MlsExtension, CipherSuite,
+    };
+    use mls_rs_core::extension::Extension;
+
+    fn with_pub(data: Vec<u8>) -> ExtensionList {
+        let mut list = ExtensionList::new();
+        list.set(Extension::new(ExtensionType::EXTERNAL_PUB, data));
+        list
+    }
+
+    #[maybe_async::test(not(mls_build_async), async(mls_build_async, crate::futures_test))]
+    async fn external_pub_is_read_encoded_or_bare() {
+        let cs = test_cipher_suite_provider(CipherSuite::CURVE25519_AES128);
+        let (_, key) = cs.kem_generate().await.unwrap();
+        let encoded = ExternalPubExt {
+            external_pub: key.clone(),
+        }
+        .into_extension()
+        .unwrap();
+        assert_eq!(encoded.extension_data.len(), key.len() + 1);
+        let mut list = ExtensionList::new();
+        list.set(encoded);
+        assert_eq!(external_pub(&list, &cs).unwrap(), key);
+        assert_eq!(external_pub(&with_pub(key.to_vec()), &cs).unwrap(), key);
+        assert!(external_pub(&with_pub(vec![5]), &cs).is_err());
+        assert!(matches!(
+            external_pub(&ExtensionList::new(), &cs),
+            Err(MlsError::MissingExternalPubExtension)
+        ));
     }
 }
